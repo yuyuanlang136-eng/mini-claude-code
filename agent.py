@@ -16,7 +16,9 @@ MODEL = os.environ["MODEL_ID"]
 WORKDIR = Path.cwd()
 SYSTEM = (
     f"You are a coding agent at {WORKDIR}. "
-    "Use tools to solve tasks. Act, don't explain."
+    "You can use tools to solve tasks when needed. "
+    "Only use tools when the user's request requires them. "
+    "If the user's intent is unclear, ask for clarification instead of inspecting or modifying the project."
 )
 CLAUDE_ORANGE = "\033[1;38;2;217;119;87m"
 DIM = "\033[2m"
