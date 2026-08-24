@@ -118,7 +118,6 @@ def check_deny_list(command: str) -> str | None:
     return None
 
 # 闸门2：用于规则匹配
-
 PERMISSION_RULES = [
     {
         "tools": ["read_file", "write_file", "edit_file"],
@@ -162,11 +161,8 @@ def check_permission(block) -> bool:
     return True
 
 def run_bash(command: str) -> str:
-    dangerous = ["rm -rf /", "sudo", "shutdown", "reboot", "> /dev/"]
-    if any(d in command for d in dangerous):
-        return "Error: Dangerous command blocked"
     try:
-        r = subprocess.run(command, shell=True, cwd=os.getcwd(),
+        r = subprocess.run(command, shell=True, cwd=WORKDIR,
                            capture_output=True, text=True, timeout=120)
         out = (r.stdout + r.stderr).strip()
         return out[:50000] if out else "(no output)"
@@ -175,16 +171,10 @@ def run_bash(command: str) -> str:
     except (FileNotFoundError, OSError) as e:
         return f"Error: {e}"
 
-def safe_path(p: str) -> Path:
-    path = (WORKDIR / p).resolve()
-    if not path.is_relative_to(WORKDIR):
-        raise ValueError(f"Path escapes workspace: {p}")
-    return path
-
 # read_file
 def run_read(path: str, limit: int | None = None):
     try:
-        lines = safe_path(path).read_text().splitlines()
+        lines = (WORKDIR / path).resolve().read_text().splitlines()
         if limit and limit < len(lines):
             lines = lines[:limit] + [f"... ({len(lines) - limit} more lines)"]
         return "\n".join(lines)
@@ -193,7 +183,7 @@ def run_read(path: str, limit: int | None = None):
 
 def run_write(path: str, content: str):
     try:
-        file_path = safe_path(path)
+        file_path = (WORKDIR / path).resolve()
         file_path.parent.mkdir(
             parents=True, # 表示中间目录也一起创建
             exist_ok=True,
@@ -208,7 +198,7 @@ def run_write(path: str, content: str):
 
 def run_edit(path: str, old_text: str, new_text: str):
     try:
-        file_path = safe_path(path)
+        file_path = (WORKDIR / path).resolve()
         text = file_path.read_text(encoding="utf-8")
 
         if old_text not in text:
@@ -282,7 +272,7 @@ def agent_loop(messages: list[dict]) -> None:
                 results.append({
                     "type": "tool_result",
                     "tool_use_id": block.id,
-                    "content": "Permission Denied",
+                    "content": "Permission denied by user. Do not retry this operation using another command or tool.",
                 })
                 continue
             handler = TOOL_HANDLERS.get(block.name)
