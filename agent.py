@@ -21,10 +21,12 @@ SYSTEM = (
     "If the user's intent is unclear, ask for clarification instead of inspecting or modifying the project."
 )
 CLAUDE_ORANGE = "\033[1;38;2;217;119;87m"
+HOOK_GRAY = "\033[90m"
+PROMPT_GREEN = "\033[32m"
 DIM = "\033[2m"
 RESET = "\033[0m"
 
-# Use Only Bash
+# Tool definitions
 TOOLS = [
     {
         "name": "bash",
@@ -105,60 +107,22 @@ TOOLS = [
     },
 ]
 
-DENY_LIST = [
-    "rm -rf /", "sudo", "shutdown", "reboot",
-    "mkfs", "dd if=", "> /dev/sda",
-]
+HOOKS = {
+    "UserPromptSubmit": [],
+    "PreToolUse": [],
+    "PostToolUse": [],
+    "Stop": [],
+}
 
-# 闸门1：一张硬拒绝表
-def check_deny_list(command: str) -> str | None:
-    for pattern in DENY_LIST:
-        if pattern in command:
-            return f"Blocked: '{pattern}' is on the deny list"
+def register_hook(event: str, callback):
+    HOOKS[event].append(callback)
+
+def trigger_hooks(event: str, *args):
+    for callback in HOOKS[event]:
+        result = callback(*args)
+        if result is not None:
+            return result
     return None
-
-# 闸门2：用于规则匹配
-PERMISSION_RULES = [
-    {
-        "tools": ["read_file", "write_file", "edit_file"],
-        "check": lambda args: not (WORKDIR / args.get("path", "")).resolve().is_relative_to(WORKDIR),
-        "message": "Access outside workspace",
-    },
-    {
-        "tools": ["bash"],
-        "check": lambda args: any(kw in args.get("command", "") for kw in ["rm ", "> /etc/", "chmod 777"]),
-        "message": "Potentially destructive command",
-    },
-]
-
-def check_rules(tool_name: str, args: dict) -> str | None:
-    for rule in PERMISSION_RULES:
-        if tool_name in rule["tools"] and rule["check"](args):
-            return rule["message"]
-    return None
-
-def ask_user(tool_name: str, args: dict, reason: str) -> str:
-    print(f"\n⚠  {reason}")
-    print(f"   Tool: {tool_name}({args})")
-    choice = input("   Allow? [y/N] ").strip().lower()
-    return "allow" if choice in ("y", "yes") else "deny"
-
-def check_permission(block) -> bool:
-    # 1
-    if block.name == "bash":
-        reason = check_deny_list(block.input.get("command", ""))
-        if reason:
-            print(f"\n⛔ {reason}")
-            return False
-
-    # 2 and 3
-    reason = check_rules(block.name, block.input)
-    if reason:
-        decision = ask_user(block.name, block.input, reason)
-        if decision == "deny":
-            return False
-
-    return True
 
 def run_bash(command: str) -> str:
     try:
@@ -237,6 +201,68 @@ TOOL_HANDLERS = {
     "glob": run_glob,
 }
 
+def context_inject_hook(query: str):
+    print(f"{HOOK_GRAY}[HOOK] UserPromptSubmit: working in {WORKDIR}{RESET}")
+    return None
+
+DENY_LIST = ["rm -rf /", "sudo", "shutdown", "reboot", "mkfs", "dd if="]
+DESTRUCTIVE = ["rm ", "> /etc/", "chmod 777"]
+
+def permission_hook(block):
+    """PreToolUse: s03 check_permission() logic moved here."""
+    if block.name == "bash":
+        for pattern in DENY_LIST:
+            if pattern in block.input.get("command", ""):
+                print(f"\n{CLAUDE_ORANGE}[blocked] '{pattern}'{RESET}")
+                return "Permission denied by deny list. Do not retry this operation using another command or tool."
+        for kw in DESTRUCTIVE:
+            if kw in block.input.get("command", ""):
+                print(f"\n{CLAUDE_ORANGE}[permission] Potentially destructive command{RESET}")
+                print(f"{CLAUDE_ORANGE}   Tool: {block.name}({block.input}){RESET}")
+                choice = input(f"{CLAUDE_ORANGE}   Allow? [y/N] {RESET}").strip().lower()
+                if choice not in ("y", "yes"):
+                    return "Permission denied by user. Do not retry this operation using another command or tool."
+    if block.name in ("read_file", "write_file", "edit_file"):
+        path = block.input.get("path", "")
+        if not (WORKDIR / path).resolve().is_relative_to(WORKDIR):
+            print(f"\n{CLAUDE_ORANGE}[permission] Access outside workspace{RESET}")
+            print(f"{CLAUDE_ORANGE}   Tool: {block.name}({block.input}){RESET}")
+            choice = input(f"{CLAUDE_ORANGE}   Allow? [y/N] {RESET}").strip().lower()
+            if choice not in ("y", "yes"):
+                return "Permission denied by user. Do not retry this operation using another command or tool."
+    return None
+
+def log_hook(block):
+    """PreToolUse: log every tool call."""
+    tool_input = str(block.input)
+    args_preview = tool_input[:200]
+    if len(tool_input) > 200:
+        args_preview += "..."
+    print(
+        f"{HOOK_GRAY}[HOOK] {block.name}{RESET} "
+        f"{DIM}{args_preview}{RESET}"
+    )
+    return None
+
+def large_output_hook(block, output):
+    """PostToolUse: warn on large output."""
+    if len(str(output)) > 100000:
+        print(f"{HOOK_GRAY}[HOOK] Large output from {block.name}: {len(str(output))} chars{RESET}")
+    return None
+
+def summary_hook(messages: list):
+    tool_count = sum(1 for m in messages
+                     for b in (m.get("content") if isinstance(m.get("content"), list) else [])
+                     if isinstance(b, dict) and b.get("type") == "tool_result")
+    print(f"{HOOK_GRAY}[HOOK] Stop: session used {tool_count} tool calls{RESET}")
+    return None
+
+register_hook("UserPromptSubmit", context_inject_hook)
+register_hook("PreToolUse", permission_hook)
+register_hook("PreToolUse", log_hook)
+register_hook("PostToolUse", large_output_hook)
+register_hook("Stop", summary_hook)
+
 def agent_loop(messages: list[dict]) -> None:
     while True:
         response = client.messages.create(
@@ -254,6 +280,15 @@ def agent_loop(messages: list[dict]) -> None:
         ]
 
         if not tool_calls:
+            force = trigger_hooks("Stop", messages)
+
+            if force:
+                messages.append({
+                    "role": "user",
+                    "content": force,
+                })
+                continue
+
             return
 
         # 存放 tool_results
@@ -268,11 +303,13 @@ def agent_loop(messages: list[dict]) -> None:
                 f"{DIM}{tool_input_preview}{RESET}"
             )
 
-            if not check_permission(block):
+            # 执行 hook
+            blocked = trigger_hooks("PreToolUse", block)
+            if blocked:
                 results.append({
                     "type": "tool_result",
                     "tool_use_id": block.id,
-                    "content": "Permission denied by user. Do not retry this operation using another command or tool.",
+                    "content": str(blocked),
                 })
                 continue
             handler = TOOL_HANDLERS.get(block.name)
@@ -280,6 +317,9 @@ def agent_loop(messages: list[dict]) -> None:
                 output = f"Error: Unknown tool: {block.name}"
             else:
                 output = handler(**block.input)
+
+            # 执行 hook
+            trigger_hooks("PostToolUse", block, output)
 
             print(str(output)[:200])
             results.append({
@@ -291,17 +331,20 @@ def agent_loop(messages: list[dict]) -> None:
         messages.append({"role": "user", "content": results})
 
 if __name__ == "__main__":
-    print("Please Enter your question:\n")
+    print(f"{CLAUDE_ORANGE}s04: Hooks{RESET}")
+    print("Enter a question, press Enter to send. Type q to quit.\n")
 
     history = []
     while True:
         try:
-            query = input("\033[36ms03 >> \033[0m")
-        except(EOFError, KeyboardInterrupt):
+            query = input(f"{PROMPT_GREEN}s04 >> {RESET}")
+        except (EOFError, KeyboardInterrupt):
             break
-        if query.strip().lower() in ("q", "quit", "exit"):
+        if query.strip().lower() in ("q", "quit", "exit", ""):
             break
 
+        # 添加 Hook
+        trigger_hooks("UserPromptSubmit", query)
         history.append({"role": "user", "content": query})
         agent_loop(history)
         response_content = history[-1]["content"]
