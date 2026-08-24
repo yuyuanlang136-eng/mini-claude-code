@@ -16,7 +16,9 @@ MODEL = os.environ["MODEL_ID"]
 WORKDIR = Path.cwd()
 SYSTEM = (
     f"You are a coding agent at {WORKDIR}. "
-    "Use tools to solve tasks. Act, don't explain."
+    "You can use tools to solve tasks when needed. "
+    "Only use tools when the user's request requires them. "
+    "If the user's intent is unclear, ask for clarification instead of inspecting or modifying the project."
 )
 CLAUDE_ORANGE = "\033[1;38;2;217;119;87m"
 DIM = "\033[2m"
@@ -103,12 +105,64 @@ TOOLS = [
     },
 ]
 
+DENY_LIST = [
+    "rm -rf /", "sudo", "shutdown", "reboot",
+    "mkfs", "dd if=", "> /dev/sda",
+]
+
+# 闸门1：一张硬拒绝表
+def check_deny_list(command: str) -> str | None:
+    for pattern in DENY_LIST:
+        if pattern in command:
+            return f"Blocked: '{pattern}' is on the deny list"
+    return None
+
+# 闸门2：用于规则匹配
+PERMISSION_RULES = [
+    {
+        "tools": ["read_file", "write_file", "edit_file"],
+        "check": lambda args: not (WORKDIR / args.get("path", "")).resolve().is_relative_to(WORKDIR),
+        "message": "Access outside workspace",
+    },
+    {
+        "tools": ["bash"],
+        "check": lambda args: any(kw in args.get("command", "") for kw in ["rm ", "> /etc/", "chmod 777"]),
+        "message": "Potentially destructive command",
+    },
+]
+
+def check_rules(tool_name: str, args: dict) -> str | None:
+    for rule in PERMISSION_RULES:
+        if tool_name in rule["tools"] and rule["check"](args):
+            return rule["message"]
+    return None
+
+def ask_user(tool_name: str, args: dict, reason: str) -> str:
+    print(f"\n⚠  {reason}")
+    print(f"   Tool: {tool_name}({args})")
+    choice = input("   Allow? [y/N] ").strip().lower()
+    return "allow" if choice in ("y", "yes") else "deny"
+
+def check_permission(block) -> bool:
+    # 1
+    if block.name == "bash":
+        reason = check_deny_list(block.input.get("command", ""))
+        if reason:
+            print(f"\n⛔ {reason}")
+            return False
+
+    # 2 and 3
+    reason = check_rules(block.name, block.input)
+    if reason:
+        decision = ask_user(block.name, block.input, reason)
+        if decision == "deny":
+            return False
+
+    return True
+
 def run_bash(command: str) -> str:
-    dangerous = ["rm -rf /", "sudo", "shutdown", "reboot", "> /dev/"]
-    if any(d in command for d in dangerous):
-        return "Error: Dangerous command blocked"
     try:
-        r = subprocess.run(command, shell=True, cwd=os.getcwd(),
+        r = subprocess.run(command, shell=True, cwd=WORKDIR,
                            capture_output=True, text=True, timeout=120)
         out = (r.stdout + r.stderr).strip()
         return out[:50000] if out else "(no output)"
@@ -117,16 +171,10 @@ def run_bash(command: str) -> str:
     except (FileNotFoundError, OSError) as e:
         return f"Error: {e}"
 
-def safe_path(p: str) -> Path:
-    path = (WORKDIR / p).resolve()
-    if not path.is_relative_to(WORKDIR):
-        raise ValueError(f"Path escapes workspace: {p}")
-    return path
-
 # read_file
 def run_read(path: str, limit: int | None = None):
     try:
-        lines = safe_path(path).read_text().splitlines()
+        lines = (WORKDIR / path).resolve().read_text().splitlines()
         if limit and limit < len(lines):
             lines = lines[:limit] + [f"... ({len(lines) - limit} more lines)"]
         return "\n".join(lines)
@@ -135,7 +183,7 @@ def run_read(path: str, limit: int | None = None):
 
 def run_write(path: str, content: str):
     try:
-        file_path = safe_path(path)
+        file_path = (WORKDIR / path).resolve()
         file_path.parent.mkdir(
             parents=True, # 表示中间目录也一起创建
             exist_ok=True,
@@ -150,7 +198,7 @@ def run_write(path: str, content: str):
 
 def run_edit(path: str, old_text: str, new_text: str):
     try:
-        file_path = safe_path(path)
+        file_path = (WORKDIR / path).resolve()
         text = file_path.read_text(encoding="utf-8")
 
         if old_text not in text:
@@ -219,6 +267,14 @@ def agent_loop(messages: list[dict]) -> None:
                 f"{CLAUDE_ORANGE}> {block.name}{RESET} "
                 f"{DIM}{tool_input_preview}{RESET}"
             )
+
+            if not check_permission(block):
+                results.append({
+                    "type": "tool_result",
+                    "tool_use_id": block.id,
+                    "content": "Permission denied by user. Do not retry this operation using another command or tool.",
+                })
+                continue
             handler = TOOL_HANDLERS.get(block.name)
             if handler is None:
                 output = f"Error: Unknown tool: {block.name}"
@@ -240,7 +296,7 @@ if __name__ == "__main__":
     history = []
     while True:
         try:
-            query = input("\033[36ms02 >> \033[0m")
+            query = input("\033[36ms03 >> \033[0m")
         except(EOFError, KeyboardInterrupt):
             break
         if query.strip().lower() in ("q", "quit", "exit"):
